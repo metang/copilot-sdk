@@ -1430,6 +1430,1097 @@ Low     │                  Dify                    Bedrock   │
 
 ---
 
+---
+
+## 18. Deep-Dive: LLM Integration Architecture
+
+### 18.1 Overview: The Complete LLM Integration Flow
+
+The Copilot SDK implements a sophisticated LLM integration architecture that sits between your application and the GitHub Copilot CLI. This section explains the complete journey of a prompt through the system, model configuration, reasoning effort control, and provider flexibility.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  Application Layer                                            │
+│  (Node.js, Python, Go, .NET)                                 │
+└────────────────┬─────────────────────────────────────────────┘
+                 │
+                 ▼
+┌──────────────────────────────────────────────────────────────┐
+│  SDK Layer                                                     │
+│  ├─ Session Creation (Model Selection)                       │
+│  ├─ Message Preparation (Prompt + Attachments)              │
+│  ├─ Provider Configuration (Standard/BYOK)                  │
+│  └─ Event Streaming (Typed Events)                          │
+└────────────────┬─────────────────────────────────────────────┘
+                 │
+                 ▼
+      JSON-RPC 2.0 Protocol
+      (stdio or TCP transport)
+                 │
+                 ▼
+┌──────────────────────────────────────────────────────────────┐
+│  Copilot CLI Server                                           │
+│  ├─ Session Management                                        │
+│  ├─ Model Discovery & Selection                              │
+│  ├─ Authentication (GitHub Copilot or BYOK)                │
+│  ├─ Request Routing (to LLM Provider)                       │
+│  └─ Response Processing & Event Emission                    │
+└────────────────┬─────────────────────────────────────────────┘
+                 │
+                 ▼
+┌──────────────────────────────────────────────────────────────┐
+│  LLM Provider Layer                                            │
+│  ├─ GitHub Copilot API (Standard)                           │
+│  │  └─ Backed by Claude/GPT models                          │
+│  ├─ BYOK Providers (Bring Your Own Key)                     │
+│  │  ├─ Anthropic Claude (direct API)                        │
+│  │  ├─ OpenAI/Azure OpenAI (GPT models)                     │
+│  │  └─ Other OpenAI-compatible endpoints                    │
+│  └─ Model Context Protocol (MCP) Servers                    │
+│      └─ Local/Remote tool providers                          │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### 18.2 Model Discovery and Selection
+
+#### **Model Discovery API**
+
+The SDK provides a `listModels()` method to discover available models and their capabilities:
+
+```typescript
+// Node.js Example
+const client = new CopilotClient();
+await client.start();
+
+const models = await client.listModels();
+// Returns: ModelInfo[]
+models.forEach(model => {
+  console.log(`Model: ${model.id} (${model.name})`);
+  console.log(`  Vision: ${model.capabilities.supports.vision}`);
+  console.log(`  Reasoning: ${model.capabilities.supports.reasoningEffort}`);
+  console.log(`  Context: ${model.capabilities.limits.max_context_window_tokens} tokens`);
+  console.log(`  Reasoning Effort Levels: ${model.supportedReasoningEfforts?.join(', ')}`);
+});
+```
+
+#### **ModelInfo Structure**
+
+```typescript
+interface ModelInfo {
+  // Unique identifier (e.g., "claude-sonnet-4.5", "gpt-4o")
+  id: string;
+  
+  // Human-readable name
+  name: string;
+  
+  // Capabilities and limits
+  capabilities: {
+    supports: {
+      vision: boolean;
+      reasoningEffort: boolean;
+    };
+    limits: {
+      max_prompt_tokens?: number;
+      max_context_window_tokens: number;
+      vision?: {
+        supported_media_types: string[];
+        max_prompt_images: number;
+        max_prompt_image_size: number;
+      };
+    };
+  };
+  
+  // Policy state (enabled/disabled/unconfigured)
+  policy?: ModelPolicy;
+  
+  // Billing multiplier
+  billing?: ModelBilling;
+  
+  // Reasoning effort support
+  supportedReasoningEfforts?: ("low" | "medium" | "high" | "xhigh")[];
+  defaultReasoningEffort?: ReasoningEffort;
+}
+```
+
+#### **Caching Strategy**
+
+The SDK implements smart model caching with locking to prevent thundering herd:
+
+```typescript
+// Internal implementation (Node.js)
+private modelsCache: ModelInfo[] | null = null;
+private modelsCacheLock: Promise<void> = Promise.resolve();
+
+async listModels(): Promise<ModelInfo[]> {
+  // Wait for any in-flight cache operation
+  await this.modelsCacheLock;
+  
+  // If cache exists, return immediately
+  if (this.modelsCache !== null) {
+    return [...this.modelsCache]; // Return copy to prevent mutation
+  }
+  
+  // Create lock for this operation
+  this.modelsCacheLock = new Promise((resolve) => {
+    // Only one listModels request at a time
+    (async () => {
+      const result = await this.connection.sendRequest("models.list", {});
+      this.modelsCache = result.models;
+      resolve();
+    })();
+  });
+  
+  await this.modelsCacheLock;
+  return [...this.modelsCache];
+}
+```
+
+**Why Caching?**
+- Model list is relatively stable (changes infrequently)
+- Reduces CLI communication overhead
+- Prevents multiple concurrent requests to list models
+- Cache is cleared when authentication changes
+
+---
+
+### 18.3 Session Creation and Model Selection
+
+#### **Session Creation Flow**
+
+When you create a session, you specify the model and related LLM configuration:
+
+```typescript
+const session = await client.createSession({
+  // LLM Configuration
+  model: "claude-sonnet-4.5",           // Optional; CLI picks default if not specified
+  reasoningEffort: "high",               // Optional; only for models that support it
+  
+  // Provider Configuration (BYOK)
+  provider: {
+    type: "anthropic",                   // or "openai", "azure"
+    baseUrl: "https://api.anthropic.com",
+    apiKey: process.env.ANTHROPIC_API_KEY
+  },
+  
+  // Tool Definitions (for LLM function calling)
+  tools: [
+    {
+      name: "get_weather",
+      description: "Get weather for a location",
+      parameters: z.object({
+        location: z.string()
+      }),
+      handler: async (args) => ({ temp: 72 })
+    }
+  ],
+  
+  // System Message Customization
+  systemMessage: {
+    type: "override",  // or "append"
+    content: "You are a code expert..."
+  },
+  
+  // Streaming Configuration
+  streaming: true,                       // Enable real-time response streaming
+  
+  // Context Management
+  infiniteSessions: { enabled: true }   // Auto-compaction at context limits
+});
+```
+
+#### **JSON-RPC Request Sent to CLI**
+
+Under the hood, the SDK sends a `session.create` JSON-RPC request:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "session.create",
+  "params": {
+    "sessionId": "uuid-123",
+    "model": "claude-sonnet-4.5",
+    "reasoningEffort": "high",
+    "tools": [
+      {
+        "name": "get_weather",
+        "description": "Get weather for a location",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "location": { "type": "string" }
+          },
+          "required": ["location"]
+        }
+      }
+    ],
+    "systemMessage": {
+      "type": "override",
+      "content": "You are a code expert..."
+    },
+    "provider": {
+      "type": "anthropic",
+      "baseUrl": "https://api.anthropic.com",
+      "apiKey": "sk-ant-..."
+    },
+    "streaming": true,
+    "infiniteSessions": { "enabled": true }
+  }
+}
+```
+
+#### **CLI Processing**
+
+The CLI server:
+1. Validates the session configuration
+2. Resolves the model (uses default if not specified)
+3. Checks model capabilities against requested features (reasoning, vision, etc.)
+4. Initializes provider authentication
+5. Creates workspace directory for infinite sessions
+6. Returns session ID and workspace path
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "sessionId": "uuid-123",
+    "workspacePath": "/path/to/.copilot/sessions/uuid-123"
+  }
+}
+```
+
+---
+
+### 18.4 Provider Configuration (BYOK - Bring Your Own Key)
+
+#### **Standard Mode vs. BYOK**
+
+**Standard Mode (No Provider Config):**
+- Uses GitHub Copilot API authentication
+- Requires GitHub Copilot subscription (or free tier)
+- Requires GitHub token (`gh auth` or `GITHUB_TOKEN` env var)
+- Access to Copilot's configured models (Claude, GPT, etc.)
+
+```typescript
+const session = await client.createSession({
+  model: "claude-sonnet-4.5"  // Uses GitHub Copilot's default models
+  // No provider: uses GitHub auth automatically
+});
+```
+
+**BYOK Mode (Custom Provider):**
+- Use your own API keys and endpoints
+- Supports Anthropic, OpenAI, Azure OpenAI, and OpenAI-compatible endpoints
+- No GitHub subscription required
+- Full control over model selection and configuration
+
+```typescript
+const session = await client.createSession({
+  provider: {
+    type: "anthropic",
+    baseUrl: "https://api.anthropic.com",
+    apiKey: process.env.ANTHROPIC_API_KEY
+  },
+  model: "claude-opus-4" // Your own models
+});
+```
+
+#### **ProviderConfig Structure**
+
+```typescript
+interface ProviderConfig {
+  // Provider type
+  type: "openai" | "azure" | "anthropic";
+  
+  // API format (OpenAI/Azure only)
+  wireApi?: "completions" | "responses";
+  
+  // Base URL for API endpoint
+  baseUrl: string;
+  
+  // Authentication: either apiKey OR bearerToken
+  apiKey?: string;
+  bearerToken?: string;
+  
+  // Azure-specific options
+  azure?: {
+    apiVersion?: string;  // Defaults to "2024-10-21"
+  };
+}
+```
+
+#### **Provider Routing Logic**
+
+```
+┌─ Determine Authentication ─┐
+│                            │
+├─ GitHub Token present? ──→ Use GitHub Copilot API
+│  (gh auth or GITHUB_TOKEN) │
+│                            │
+├─ provider config? ────────→ Use Custom Provider
+│  (config.provider)         │
+│                            │
+├─ Neither? ────────────────→ Try automatic detection
+│  - Try gh CLI auth         │
+│  - Fall back to default    │
+│                            │
+└────────────────────────────┘
+
+For Custom Providers:
+┌─ Construct API Request ─┐
+│                         │
+├─ Type: "openai"? ──────→ Use OpenAI API format
+│  (GPT models)           │
+│                         │
+├─ Type: "azure"? ──────→ Use Azure OpenAI format
+│  (GPT models via Azure)  │
+│                         │
+├─ Type: "anthropic"? ──→ Use Anthropic API format
+│  (Claude models)        │
+│                         │
+├─ wireApi override? ───→ Use specified format
+│  (for compatibility)     │
+│                         │
+└─────────────────────────┘
+```
+
+#### **Authentication Headers**
+
+```
+Standard GitHub Copilot:
+  Authorization: Bearer <github-token>
+  X-Copilot-Client-Version: <version>
+
+BYOK with API Key:
+  Authorization: Bearer <api-key>
+  (or provider-specific header)
+
+BYOK with Bearer Token:
+  Authorization: Bearer <bearer-token>
+
+Azure OpenAI:
+  api-key: <api-key>
+  (OR Authorization: Bearer <token> depending on auth method)
+```
+
+---
+
+### 18.5 Reasoning Effort Control
+
+#### **Reasoning Effort Configuration**
+
+For models that support extended reasoning (like Claude models):
+
+```typescript
+type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
+
+const session = await client.createSession({
+  model: "claude-opus-4",
+  reasoningEffort: "high"
+  // or "low", "medium", "xhigh"
+});
+```
+
+#### **Reasoning Effort Capabilities**
+
+Check which models support reasoning effort:
+
+```typescript
+const models = await client.listModels();
+
+models.forEach(model => {
+  if (model.capabilities.supports.reasoningEffort) {
+    console.log(`${model.name}:`);
+    console.log(`  Supported: ${model.supportedReasoningEfforts?.join(', ')}`);
+    console.log(`  Default: ${model.defaultReasoningEffort}`);
+  }
+});
+
+// Output example:
+// claude-opus-4:
+//   Supported: low,medium,high,xhigh
+//   Default: high
+```
+
+#### **Reasoning Effort Effects**
+
+| Level | Characteristics | Use Case |
+|-------|-----------------|----------|
+| **low** | Fast, minimal reasoning | Simple queries, brainstorming |
+| **medium** | Balanced (default) | General-purpose tasks |
+| **high** | More thorough analysis | Complex problem-solving |
+| **xhigh** | Maximum reasoning depth | Very complex multi-step problems |
+
+**Impact:**
+- **Latency:** Increases with effort level (low < medium < high < xhigh)
+- **Cost:** May increase with effort level (depends on provider)
+- **Quality:** Generally improves with higher effort (better reasoning)
+- **Token Usage:** Higher effort = more tokens consumed
+
+#### **Implementation in Request**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "session.send",
+  "params": {
+    "sessionId": "uuid-123",
+    "prompt": "Solve this complex optimization problem...",
+    "reasoning_effort": "xhigh"
+  }
+}
+```
+
+**Events Emitted:**
+```
+assistant.reasoning           (Full reasoning block)
+  └─ reasoningId: "reason-123"
+  └─ content: "Let me think about this step by step..."
+
+assistant.reasoning_delta     (Streaming reasoning chunks)
+  └─ deltaContent: "First, I need to..."
+
+assistant.message             (Final response)
+  └─ content: "The answer is..."
+```
+
+---
+
+### 18.6 Message Transmission and Streaming
+
+#### **Message Sending**
+
+```typescript
+// Simple message
+await session.send({
+  prompt: "Explain this code"
+});
+
+// Message with attachments
+await session.send({
+  prompt: "Analyze this code",
+  attachments: [
+    { type: "file", path: "./src/index.ts" },
+    { type: "image", data: imageBuffer }
+  ],
+  mode: "enqueue"  // or "immediate"
+});
+```
+
+#### **JSON-RPC Request Format**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 42,
+  "method": "session.send",
+  "params": {
+    "sessionId": "uuid-123",
+    "prompt": "Analyze this code",
+    "attachments": [
+      {
+        "type": "file",
+        "path": "./src/index.ts"
+      },
+      {
+        "type": "image",
+        "data": "base64-encoded-image-data"
+      }
+    ],
+    "mode": "enqueue"
+  }
+}
+```
+
+#### **Streaming Response Flow**
+
+When `streaming: true` in session config:
+
+```
+Client                           CLI                    LLM Provider
+  │                             │                            │
+  ├─ session.send() ───────────→ │                            │
+  │                             ├─ Route to LLM ────────────→ │
+  │                             │                            │
+  │                             │ ← Token 1, Token 2, ... ── │
+  │                             │                            │
+  │← assistant.message_delta ── │ (streaming enabled)        │
+  │   (content chunk 1)         │                            │
+  │                             │                            │
+  │← assistant.message_delta ── │                            │
+  │   (content chunk 2)         │                            │
+  │                             │                            │
+  │← assistant.message_delta ── │                            │
+  │   (content chunk 3)         │                            │
+  │                             │                            │
+  │← assistant.message ────────  │ (full response)           │
+  │   (complete response)       │                            │
+  │                             │                            │
+  │← session.idle ──────────────│ (ready for next message)   │
+  │                             │                            │
+```
+
+#### **Event Types During Streaming**
+
+```typescript
+// Streaming chunks
+session.on("assistant.message_delta", (event) => {
+  console.log("Chunk:", event.data.deltaContent);
+  // Accumulate: fullResponse += event.data.deltaContent
+});
+
+// Reasoning (if reasoning_effort enabled)
+session.on("assistant.reasoning", (event) => {
+  console.log("Full reasoning:", event.data.content);
+});
+
+session.on("assistant.reasoning_delta", (event) => {
+  console.log("Reasoning chunk:", event.data.deltaContent);
+});
+
+// Final message
+session.on("assistant.message", (event) => {
+  console.log("Complete response:", event.data.content);
+});
+
+// Session ready for next message
+session.on("session.idle", (event) => {
+  console.log("Session ready for next prompt");
+});
+```
+
+#### **Delta Accumulation Pattern**
+
+```typescript
+let fullResponse = "";
+
+session.on("assistant.message_delta", (event) => {
+  fullResponse += event.data.deltaContent;
+  // Update UI in real-time
+  updateUIWithPartialResponse(fullResponse);
+});
+
+session.on("assistant.message", (event) => {
+  // Final response available
+  fullResponse = event.data.content; // Use final version
+  console.log("Final:", fullResponse);
+});
+```
+
+---
+
+### 18.7 Token Management and Context Handling
+
+#### **Token Limits**
+
+Each model has token constraints:
+
+```typescript
+const model = await client.listModels()
+  .then(m => m.find(m => m.id === "claude-opus-4"));
+
+console.log(`Max prompt tokens: ${model.capabilities.limits.max_prompt_tokens}`);
+console.log(`Context window: ${model.capabilities.limits.max_context_window_tokens}`);
+```
+
+#### **Context Compaction (Infinite Sessions)**
+
+When context approaches limits, the SDK automatically compacts:
+
+```typescript
+const session = await client.createSession({
+  infiniteSessions: {
+    enabled: true,
+    bufferExhaustionThreshold: 0.95  // Compact at 95% capacity
+  }
+});
+
+// Workspace structure:
+// .copilot/sessions/<sessionId>/
+//   ├─ checkpoints/           (Compressed context snapshots)
+//   │  ├─ checkpoint_1.md
+//   │  ├─ checkpoint_2.md
+//   │  └─ ...
+//   ├─ plan.md                (Current plan/reasoning)
+//   ├─ files/                 (Generated files)
+//   │  ├─ output.txt
+//   │  └─ ...
+//   └─ messages.log           (Message history)
+```
+
+#### **Context Truncation Events**
+
+```typescript
+session.on("session.context_truncation", (event) => {
+  console.log(`Truncated ${event.data.tokensRemovedDuringTruncation} tokens`);
+  console.log(`Kept: ${event.data.keptTokens} tokens`);
+  console.log(`Reason: ${event.data.truncationReason}`);
+});
+```
+
+**Truncation Reasons:**
+- `context_window_overflow` - Hit context limit
+- `budget_exhaustion` - Hit buffer threshold
+- `manual_compaction` - User-initiated
+
+---
+
+### 18.8 Tool Integration with LLM
+
+#### **Tool Definition and Registration**
+
+```typescript
+const weatherTool = defineTool(
+  {
+    name: "get_weather",
+    description: "Get weather for a location",
+    parameters: z.object({
+      location: z.string().describe("City name"),
+      units: z.enum(["celsius", "fahrenheit"]).optional()
+    })
+  },
+  async (params) => {
+    // Your implementation
+    return { temp: 72, condition: "sunny" };
+  }
+);
+
+const session = await client.createSession({
+  tools: [weatherTool]
+});
+```
+
+#### **JSON Schema Auto-Generation**
+
+Zod/Pydantic schemas are automatically converted to JSON Schema:
+
+```typescript
+// Zod definition
+z.object({
+  location: z.string().describe("City name"),
+  units: z.enum(["celsius", "fahrenheit"]).optional(),
+  precision: z.number().min(0).max(2)
+})
+
+// Converted to JSON Schema
+{
+  "type": "object",
+  "properties": {
+    "location": {
+      "type": "string",
+      "description": "City name"
+    },
+    "units": {
+      "type": "string",
+      "enum": ["celsius", "fahrenheit"]
+    },
+    "precision": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 2
+    }
+  },
+  "required": ["location"]
+}
+```
+
+#### **Tool Invocation Flow**
+
+```
+1. LLM decides to use tool
+         ↓
+2. tool.call.request event emitted
+   {
+     toolName: "get_weather",
+     toolId: "call-123",
+     args: { location: "San Francisco" }
+   }
+         ↓
+3. Application handler receives request
+         ↓
+4. Execute tool or handle specially
+   - Success: sendToolResult(success, { temp: 72 })
+   - Failure: sendToolResult(failure, error)
+   - Denial:  sendToolResult(denial, reason)
+         ↓
+5. LLM receives result
+         ↓
+6. Continues reasoning or completes
+```
+
+#### **Tool Result Handling**
+
+```typescript
+session.on("tool.call.request", async (event) => {
+  const { toolName, toolId, args } = event.data;
+  
+  try {
+    if (toolName === "get_weather") {
+      const result = await getWeatherForLocation(args.location);
+      await session.sendToolResult(toolId, {
+        type: "success",
+        data: result
+      });
+    }
+  } catch (error) {
+    await session.sendToolResult(toolId, {
+      type: "failure",
+      error: error.message
+    });
+  }
+});
+```
+
+---
+
+### 18.9 Error Handling and Resilience
+
+#### **Error Context Tracking**
+
+```typescript
+session.on("session.error", (event) => {
+  const error = event.data;
+  
+  console.log(`Error: ${error.errorMessage}`);
+  console.log(`Context: ${error.errorContext}`); // "model_call" | "tool_execution" | "system" | "user_input"
+  console.log(`Code: ${error.errorCode}`);
+  
+  // Handle based on context
+  switch (error.errorContext) {
+    case "model_call":
+      // LLM API error
+      console.log("Issue with LLM provider");
+      break;
+    case "tool_execution":
+      // Tool execution failed
+      console.log("Tool failed to execute");
+      break;
+  }
+});
+```
+
+#### **Common Error Scenarios**
+
+| Error | Cause | Recovery |
+|-------|-------|----------|
+| **authentication_failed** | Invalid/expired auth token | Refresh token, check credentials |
+| **model_not_found** | Model doesn't exist or unavailable | Use listModels() to find available |
+| **rate_limited** | Too many requests | Implement exponential backoff |
+| **context_length_exceeded** | Input exceeds model limits | Reduce input or use infinite sessions |
+| **provider_unreachable** | BYOK provider API unavailable | Check network, validate endpoint |
+| **tool_execution_timeout** | Tool took too long | Increase timeout or optimize tool |
+
+#### **Automatic Retry Strategy**
+
+The CLI implements exponential backoff for transient errors:
+
+```
+Attempt 1: Immediate
+Attempt 2: Wait 100ms
+Attempt 3: Wait 200ms (up to 5 retries)
+Attempt 4: Wait 400ms
+Attempt 5: Wait 800ms
+Then: Fail with error
+```
+
+Retryable errors:
+- Network timeouts
+- Temporary provider unavailability (5xx)
+- Rate limiting (429)
+
+Non-retryable errors:
+- Authentication failures (401)
+- Invalid model (404)
+- Malformed requests (400)
+
+---
+
+### 18.10 Model Switching and Resumption
+
+#### **Model Selection Strategy**
+
+```
+Session Creation:
+  1. If config.model specified → Use that model
+  2. Else if provider specified → Use provider's default
+  3. Else → Use GitHub Copilot's default model
+  
+Resumption:
+  1. Resume with same model as original session
+  2. Can override reasoningEffort on resume
+  3. Cannot change model mid-session (create new session instead)
+```
+
+#### **Session Resumption with Updated Config**
+
+```typescript
+// Original session
+const session1 = await client.createSession({
+  model: "claude-sonnet-4.5",
+  reasoningEffort: "medium"
+});
+
+// Later: resume and change reasoning effort
+const session2 = await client.resumeSession(session1.sessionId, {
+  reasoningEffort: "high"  // Can change this
+  // model stays the same (set at creation)
+});
+```
+
+**Why no mid-session model switching?**
+- Different models have different capabilities
+- Context interpretation varies per model
+- Would break agentic continuity
+- Message history is model-specific
+
+---
+
+### 18.11 Vision Support and Attachments
+
+#### **Vision Capabilities**
+
+Check if a model supports images:
+
+```typescript
+const model = await client.listModels()
+  .then(m => m.find(m => m.id === "claude-opus-4"));
+
+if (model.capabilities.supports.vision) {
+  const limits = model.capabilities.limits.vision;
+  console.log(`Max images: ${limits.max_prompt_images}`);
+  console.log(`Max image size: ${limits.max_prompt_image_size} bytes`);
+  console.log(`Supported types: ${limits.supported_media_types.join(', ')}`);
+}
+```
+
+#### **Sending Images**
+
+```typescript
+await session.send({
+  prompt: "Analyze this image",
+  attachments: [
+    {
+      type: "image",
+      data: imageBuffer // PNG, JPEG, GIF, WebP
+    }
+  ]
+});
+```
+
+---
+
+### 18.12 Performance Characteristics
+
+#### **Latency Profile for LLM Requests**
+
+| Operation | Latency | Notes |
+|-----------|---------|-------|
+| **session.create** | 100-300ms | Model validation, workspace setup |
+| **First token (streaming)** | 500ms-5s | Depends on model, reasoning effort, request complexity |
+| **Token generation** | 50-200ms per token | Variable; higher with xhigh reasoning |
+| **Tool execution** | Variable | Depends on tool implementation |
+| **Tool result processing** | 100-500ms | LLM processes result |
+| **session.idle event** | 1-30s | Total response time |
+
+#### **Typical Full Conversation Latency**
+
+```
+Simple prompt (no tools):
+  Initial: 2-5 seconds
+  Per follow-up: 1-3 seconds
+
+Complex prompt (reasoning_effort: high):
+  Initial: 5-15 seconds
+  Per follow-up: 3-10 seconds
+
+With tool calls:
+  Initial: 3-8 seconds
+  Per tool round: 2-5 seconds
+  Multiple rounds: Can take minutes
+```
+
+#### **Token Consumption Estimates**
+
+```
+Typical conversational exchanges:
+  User prompt: 100-500 tokens
+  Assistant response: 200-1000 tokens
+  Context overhead: 200-500 tokens
+
+With reasoning (xhigh):
+  Reasoning tokens: 500-5000+ tokens
+  Actual response: Additional 100-500 tokens
+  Total: 3-10x normal cost
+
+Tool calling:
+  Tool call overhead: 50-200 tokens
+  Tool result context: 100-500 tokens per tool call
+  Per round: 150-700 tokens additional
+```
+
+---
+
+### 18.13 Advanced: Direct CLI Protocol Integration
+
+#### **For Developers Building on Top of Copilot SDK**
+
+If you're extending the SDK, understanding the CLI protocol is valuable:
+
+**Protocol Version Check:**
+```typescript
+const status = await client.getStatus();
+console.log(`CLI Version: ${status.version}`);
+console.log(`Protocol Version: ${status.protocolVersion}`);
+```
+
+**Raw Message Connection:**
+```typescript
+// Direct JSON-RPC access (for advanced use cases)
+const response = await connection.sendRequest("custom.method", {
+  param: "value"
+});
+```
+
+**Event Stream Monitoring:**
+```typescript
+// Listen to raw JSON-RPC notifications
+connection.onNotification((method, params) => {
+  if (method === "session/event") {
+    const { sessionId, event } = params;
+    console.log(`Raw event: ${event.type}`);
+  }
+});
+```
+
+---
+
+### 18.14 LLM Integration Best Practices
+
+#### **1. Model Selection**
+
+```typescript
+// ✅ Good: Check capabilities before use
+const models = await client.listModels();
+const modelForVision = models.find(m => m.capabilities.supports.vision);
+if (modelForVision) {
+  const session = await client.createSession({ model: modelForVision.id });
+}
+
+// ❌ Avoid: Assuming model capabilities
+await client.createSession({ model: "some-model" });
+// Then later trying to use features it doesn't support
+```
+
+#### **2. Reasoning Effort**
+
+```typescript
+// ✅ Good: Match reasoning effort to complexity
+const models = await client.listModels();
+const model = models.find(m => m.id === "claude-opus-4");
+
+if (isComplexProblem) {
+  await client.createSession({
+    model: model.id,
+    reasoningEffort: "high"
+  });
+} else {
+  // Save tokens for simple queries
+  await client.createSession({
+    model: model.id,
+    reasoningEffort: "low"
+  });
+}
+```
+
+#### **3. Context Management**
+
+```typescript
+// ✅ Good: Enable infinite sessions for long conversations
+const session = await client.createSession({
+  infiniteSessions: {
+    enabled: true,
+    bufferExhaustionThreshold: 0.85  // Compact early
+  }
+});
+
+// ✅ Good: Listen for truncation events
+session.on("session.context_truncation", (event) => {
+  console.log(`Context compacted. Tokens removed: ${event.data.tokensRemovedDuringTruncation}`);
+});
+
+// ❌ Avoid: Ignoring context limits
+// Sessions will fail if context exceeds limits without infinite sessions
+```
+
+#### **4. Tool Definitions**
+
+```typescript
+// ✅ Good: Precise parameter definitions
+const tool = defineTool({
+  name: "search_database",
+  description: "Search the product database",
+  parameters: z.object({
+    query: z.string().describe("Search query"),
+    limit: z.number().int().min(1).max(100).default(10),
+    includeArchived: z.boolean().optional()
+  })
+}, handler);
+
+// ❌ Avoid: Vague or overly complex tools
+const tool = defineTool({
+  name: "do_something",
+  description: "Do something",
+  parameters: z.object({ anything: z.any() })
+}, handler);
+```
+
+#### **5. Error Handling**
+
+```typescript
+// ✅ Good: Comprehensive error handling
+session.on("session.error", async (event) => {
+  if (event.data.errorContext === "model_call") {
+    console.error("LLM API error:", event.data.errorMessage);
+    // Handle gracefully
+  }
+});
+
+session.on("tool.call.request", async (event) => {
+  try {
+    const result = await executeTool(event.data);
+    await session.sendToolResult(event.data.toolId, { type: "success", data: result });
+  } catch (error) {
+    await session.sendToolResult(event.data.toolId, { type: "failure", error: error.message });
+  }
+});
+```
+
+#### **6. Provider Configuration**
+
+```typescript
+// ✅ Good: Secure credential handling
+const session = await client.createSession({
+  provider: {
+    type: "anthropic",
+    baseUrl: "https://api.anthropic.com",
+    apiKey: process.env.ANTHROPIC_API_KEY  // From env, never hardcode
+  }
+});
+
+// ✅ Good: Validate configuration
+if (!process.env.ANTHROPIC_API_KEY) {
+  throw new Error("ANTHROPIC_API_KEY not set");
+}
+
+// ❌ Avoid: Hardcoding credentials
+provider: { apiKey: "sk-ant-abc123..." }
+```
+
+---
+
 **Generated:** February 3, 2026  
 **Repository:** github.com/anomalyco/copilot-sdk  
 **SDK Versions Analyzed:** Node.js v0.1.8, Python v0.1.0, Go, .NET (latest)
